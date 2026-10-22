@@ -53,6 +53,11 @@ Resume:
 python train.py --dataset massachusetts --resume ./checkpoints/mass/last.pt
 ```
 
+## Pretrained Weights
+
+- [Massachusetts](https://drive.google.com/file/d/1qoh7CVGKMRBh4xPZoXb-I_gxp7trJ2QO/view?usp=sharing)
+- [DeepGlobe](https://drive.google.com/file/d/1ziZKXzd37AERdwctYHqvpP8Vb3Y0-ZuE/view?usp=sharing)
+
 ## Testing
 ```shell
 python test_native.py --ckpt ./checkpoints/mass/last.pt --dataset massachusetts
