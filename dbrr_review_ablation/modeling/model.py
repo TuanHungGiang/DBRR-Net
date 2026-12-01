@@ -1,0 +1,944 @@
+from __future__ import annotations
+
+import itertools
+from pathlib import Path
+from typing import Dict, Iterable, Optional, Sequence, Tuple, Union
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import Tensor
+
+from .decoder import (
+    ConvBNAct,
+    ConvGNAct,
+    RepDepthwiseBlock,
+    RepVGGBlock,
+    RoadReconstructionDecoder,
+    StripPoolingModule,
+    _group_count,
+)
+
+
+def _extract_state_dict(checkpoint: object) -> Dict[str, Tensor]:
+    if not isinstance(checkpoint, dict):
+        raise TypeError("Encoder checkpoint must contain a state dictionary")
+    for key in ("state_dict", "model", "ema"):
+        candidate = checkpoint.get(key)
+        if isinstance(candidate, dict):
+            checkpoint = candidate
+            break
+    if not isinstance(checkpoint, dict):
+        raise TypeError("Could not find a state dictionary")
+    state: Dict[str, Tensor] = {}
+    for key, value in checkpoint.items():
+        if not isinstance(value, Tensor):
+            continue
+        clean = str(key)
+        for prefix in ("module.", "encoder.backbone.", "backbone."):
+            if clean.startswith(prefix):
+                clean = clean[len(prefix) :]
+        state[clean] = value
+    return state
+
+
+def _build_resnet34(
+    imagenet_pretrained: bool,
+    encoder_weights_path: Optional[str],
+) -> nn.Module:
+    try:
+        from torchvision.models import ResNet34_Weights, resnet34
+
+        weights = (
+            ResNet34_Weights.DEFAULT
+            if imagenet_pretrained and not encoder_weights_path
+            else None
+        )
+        backbone = resnet34(weights=weights)
+    except ImportError as error:
+        raise ImportError("torchvision is required for ResNet-34") from error
+    except TypeError:
+        from torchvision.models import resnet34
+
+        backbone = resnet34(
+            pretrained=bool(imagenet_pretrained and not encoder_weights_path)
+        )
+
+    if encoder_weights_path:
+        path = Path(encoder_weights_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Encoder weights not found: {path}")
+        try:
+            checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+        except TypeError:
+            checkpoint = torch.load(path, map_location="cpu")
+        state = _extract_state_dict(checkpoint)
+        missing, _ = backbone.load_state_dict(state, strict=False)
+        matched = len(backbone.state_dict()) - len(missing)
+        if matched < 100:
+            raise RuntimeError(
+                f"Only {matched} ResNet tensors matched {path}; wrong weights?"
+            )
+    return backbone
+
+
+class TruncatedResNet34(nn.Module):
+    """Return pretrained ResNet features through layer4 (S32)."""
+
+    out_channels = (64, 64, 128, 256, 512)
+
+    def __init__(
+        self,
+        imagenet_pretrained: bool = True,
+        encoder_weights_path: Optional[str] = None,
+        include_layer4: bool = True,
+    ) -> None:
+        super().__init__()
+        backbone = _build_resnet34(
+            imagenet_pretrained=imagenet_pretrained,
+            encoder_weights_path=encoder_weights_path,
+        )
+        self.stem = nn.Sequential(backbone.conv1, backbone.bn1, backbone.relu)
+        self.maxpool = backbone.maxpool
+        self.layer1 = backbone.layer1
+        self.layer2 = backbone.layer2
+        self.layer3 = backbone.layer3
+        self.layer4 = backbone.layer4 if include_layer4 else nn.Identity()
+
+    def forward(
+        self, x: Tensor
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        stem_s2 = self.stem(x)
+        shallow_s4 = self.layer1(self.maxpool(stem_s2))
+        shared_s8 = self.layer2(shallow_s4)
+        semantic_s16 = self.layer3(shared_s8)
+        semantic_s32 = self.layer4(semantic_s16)
+        return stem_s2, shallow_s4, shared_s8, semantic_s16, semantic_s32
+
+
+def _detail_stage(
+    channels: int, blocks: int, deploy: bool, block_type: str
+) -> nn.Sequential:
+    if block_type == "plain":
+        return nn.Sequential(
+            *(ConvBNAct(channels, channels, 3) for _ in range(max(1, blocks)))
+        )
+    return nn.Sequential(
+        *[
+            RepVGGBlock(channels, channels, deploy=deploy)
+            for _ in range(max(1, int(blocks)))
+        ]
+    )
+
+
+class ProgressiveDAPPM(nn.Module):
+    """Progressively aggregate adaptive pooled context at the semantic S32 map.
+
+    GroupNorm keeps the global 1x1 branch valid for small per-GPU batches.
+    Pooling proceeds from finer to coarser grids, so each stage adds broader
+    context to the previous representation before concatenation.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        branch_channels: int,
+        out_channels: int,
+        pool_sizes: Sequence[int] = (1, 2, 4, 8),
+    ) -> None:
+        super().__init__()
+        sizes = tuple(sorted({int(size) for size in pool_sizes}, reverse=True))
+        if not sizes or min(sizes) < 1:
+            raise ValueError("DAPPM pool sizes must be positive")
+        self.pool_sizes = sizes
+        self.scale0 = ConvGNAct(in_channels, branch_channels, 1, padding=0)
+        self.pool_projections = nn.ModuleList(
+            ConvGNAct(in_channels, branch_channels, 1, padding=0)
+            for _ in sizes
+        )
+        self.processes = nn.ModuleList(
+            ConvGNAct(branch_channels, branch_channels, 3)
+            for _ in sizes
+        )
+        self.compression = ConvGNAct(
+            branch_channels * (len(sizes) + 1),
+            out_channels,
+            1,
+            padding=0,
+            activation=False,
+        )
+        self.shortcut = ConvGNAct(
+            in_channels,
+            out_channels,
+            1,
+            padding=0,
+            activation=False,
+        )
+        self.activation = nn.ReLU(inplace=True)
+
+    def forward(self, x: Tensor) -> Tensor:
+        output_size = x.shape[-2:]
+        previous = self.scale0(x)
+        outputs = [previous]
+        for configured_size, projection, process in zip(
+            self.pool_sizes, self.pool_projections, self.processes
+        ):
+            grid = max(1, min(configured_size, *output_size))
+            pooled = F.adaptive_avg_pool2d(x, (grid, grid))
+            pooled = projection(pooled)
+            pooled = F.interpolate(
+                pooled,
+                size=output_size,
+                mode="bilinear",
+                align_corners=False,
+            )
+            previous = process(previous + pooled)
+            outputs.append(previous)
+        context = self.compression(torch.cat(outputs, dim=1))
+        return self.activation(context + self.shortcut(x))
+
+
+class ControlledRoadFusion(nn.Module):
+    """Selectively inject semantic context into the persistent S8 detail path.
+
+    The two branches are normalized independently and concatenated so their
+    channel identities are not destroyed by an element-wise sum.  The detail
+    stream is the residual anchor; a small learnable per-channel scale lets
+    semantic information enter gradually.  One directional RepDepthwise block
+    refines the fused road geometry and is deployable as a single DW 5x5 conv.
+
+    When bilateral_fusion="spatial" (already used for the semantic<->detail
+    exchange), the same treatment now also applies here: a per-pixel
+    ResidualSpatialGate modulates how much of the mixed detail+semantic
+    content enters, instead of a single static per-channel scale. This
+    closes a gap in the original design -- the exchange gate already had a
+    spatial option, this one did not -- reusing the existing, zero-init-safe
+    gate module rather than inventing a new mechanism.
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        refine_blocks: int = 1,
+        deploy: bool = False,
+        spatial_gate: bool = False,
+        mode: str = "gated",
+        asymmetric_kernels: bool = True,
+    ) -> None:
+        super().__init__()
+        if mode not in {"gated", "gate_one", "sum", "concat"}:
+            raise ValueError(f"Unknown final fusion mode: {mode}")
+        self.mode = mode
+        self.detail_norm = nn.BatchNorm2d(channels)
+        self.semantic_norm = nn.BatchNorm2d(channels)
+        if mode != "sum":
+            self.fusion_projection = ConvBNAct(
+                channels * 2, channels, 1, padding=0, activation=False
+            )
+        if mode in {"gated", "gate_one"}:
+            self.fusion_scale = nn.Parameter(
+                torch.full((1, channels, 1, 1), 0.10)
+            )
+        self.spatial_gate = bool(spatial_gate) and mode == "gated"
+        if self.spatial_gate:
+            self.fusion_spatial_gate = ResidualSpatialGate(
+                channels,
+                channels,
+                hidden_channels=max(16, min(64, channels // 2)),
+            )
+        self.refinement = nn.Sequential(
+            *[
+                RepDepthwiseBlock(channels, deploy, asymmetric_kernels)
+                for _ in range(max(1, int(refine_blocks)))
+            ]
+        )
+        self.activation = nn.ReLU(inplace=True)
+
+    def forward(self, detail: Tensor, semantic: Tensor) -> Tensor:
+        if detail.shape[-2:] != semantic.shape[-2:]:
+            raise ValueError("Detail and semantic maps must be spatially aligned")
+        detail_norm = self.detail_norm(detail)
+        semantic_norm = self.semantic_norm(semantic)
+        if self.mode == "sum":
+            fused = detail_norm + semantic_norm
+        else:
+            fused = self.fusion_projection(
+                torch.cat((detail_norm, semantic_norm), dim=1)
+            )
+            if self.spatial_gate:
+                fused = self.fusion_spatial_gate(detail, fused) * fused
+            if self.mode in {"gated", "gate_one"}:
+                fused = detail + self.fusion_scale * fused
+        return self.refinement(self.activation(fused))
+
+
+class ResidualSpatialGate(nn.Module):
+    """Predict one spatial modulation map for a residual exchange.
+
+    The gate sees independently normalized target and projected-source
+    features.  Its output is ``2 * sigmoid(logits)`` rather than a plain
+    sigmoid.  Zero-initializing the last convolution therefore starts the
+    gate at exactly one, making the spatial variant initially identical to
+    the original channel-scaled residual exchange.  Training can then
+    suppress clutter and strengthen road-shaped regions without an abrupt
+    change to the pretrained feature distribution.
+    """
+
+    def __init__(
+        self,
+        target_channels: int,
+        source_channels: int,
+        hidden_channels: int,
+    ) -> None:
+        super().__init__()
+        hidden_channels = max(8, int(hidden_channels))
+        self.target_norm = nn.GroupNorm(
+            _group_count(target_channels), target_channels
+        )
+        self.source_norm = nn.GroupNorm(
+            _group_count(source_channels), source_channels
+        )
+        self.mix = nn.Sequential(
+            nn.Conv2d(
+                target_channels + source_channels,
+                hidden_channels,
+                3,
+                padding=1,
+                bias=False,
+            ),
+            nn.GroupNorm(
+                _group_count(hidden_channels), hidden_channels
+            ),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(hidden_channels, 1, 1, bias=True),
+        )
+        nn.init.zeros_(self.mix[-1].weight)
+        nn.init.zeros_(self.mix[-1].bias)
+        self.register_buffer(
+            "last_mean", torch.ones((), dtype=torch.float32), persistent=False
+        )
+        self.register_buffer(
+            "last_std", torch.zeros((), dtype=torch.float32), persistent=False
+        )
+
+    def forward(self, target: Tensor, projected_source: Tensor) -> Tensor:
+        if target.shape[-2:] != projected_source.shape[-2:]:
+            raise ValueError("Spatial-gate inputs must be spatially aligned")
+        logits = self.mix(
+            torch.cat(
+                (
+                    self.target_norm(target),
+                    self.source_norm(projected_source),
+                ),
+                dim=1,
+            )
+        )
+        gate = 2.0 * torch.sigmoid(logits)
+        self.last_mean.copy_(gate.detach().float().mean())
+        self.last_std.copy_(gate.detach().float().std(unbiased=False))
+        return gate
+
+
+class DualResolutionContext(nn.Module):
+    """Road-specific separation of detail and semantic responsibilities.
+
+    V4 removes Detail->Semantic injection completely.  The two branches now
+    have deliberately different jobs:
+
+    * Detail S8 preserves road geometry and receives the already-useful
+      Semantic->Detail guidance from Layer3 S16.
+    * Semantic S16 stays independent, proceeds through pretrained ResNet
+      layer4, and gathers broad S32 context through DAPPM.
+    * Detail and semantic/context meet only in the final gated road fusion.
+
+    This follows the common road-extraction pattern of keeping edge/detail and
+    semantic/context representations separate until a dedicated fusion stage,
+    rather than forcing detail texture into the semantic representation.
+
+    The loss, semantic auxiliary head, strip pooling, decoder, and final fusion
+    implementation are intentionally unchanged from V3 so this is a clean
+    architectural ablation of the D->S route.
+    """
+
+    def __init__(
+        self,
+        detail_channels: int = 96,
+        semantic_channels: int = 192,
+        dappm_channels: int = 32,
+        dappm_pool_sizes: Sequence[int] = (1, 2, 4, 8),
+        detail_blocks: Sequence[int] = (2, 2),
+        semantic_blocks: int = 2,
+        fusion_blocks: int = 1,
+        bilateral_fusion: str = "spatial",
+        deploy: bool = False,
+        ablate_dappm: bool = False,
+        ablate_detail_refinement: bool = False,
+        ablate_strip_pooling: bool = False,
+        ablate_guidance: bool = False,
+        final_fusion_mode: str = "gated",
+        detail_block_type: str = "repvgg",
+        ablate_asymmetric_kernels: bool = False,
+        detail_stride: int = 8,
+        context_stride: int = 32,
+    ) -> None:
+        super().__init__()
+        if len(detail_blocks) != 2:
+            raise ValueError("detail_blocks must contain two stage depths")
+        bilateral_fusion = str(bilateral_fusion).lower()
+        if bilateral_fusion not in {"static", "spatial"}:
+            raise ValueError(
+                "bilateral_fusion must be either 'static' or 'spatial'"
+            )
+        self.bilateral_fusion = bilateral_fusion
+        if detail_block_type not in {"repvgg", "plain"}:
+            raise ValueError(f"Unknown detail block type: {detail_block_type}")
+        if detail_stride not in {4, 8} or context_stride not in {16, 32}:
+            raise ValueError("Detail stride must be 4 or 8, and context stride 16 or 32")
+        self.detail_stride = detail_stride
+        self.context_stride = context_stride
+
+        # Ablation switches for the component study in Section~\ref{subsec:ablation}.
+        # ablate_detail_refinement removes both RepVGG stages, the
+        # semantic-to-detail guidance, and strip pooling, so it implies
+        # ablate_strip_pooling; kept as a separate flag only for reporting.
+        self.ablate_dappm = bool(ablate_dappm)
+        self.ablate_detail_refinement = bool(ablate_detail_refinement)
+        self.use_guidance = not (ablate_guidance or self.ablate_detail_refinement)
+        self.ablate_strip_pooling = (
+            bool(ablate_strip_pooling) or self.ablate_detail_refinement
+        )
+
+        if self.detail_stride == 4:
+            self.detail_projection_s4 = ConvBNAct(64, detail_channels, 1, padding=0)
+        else:
+            self.detail_projection = ConvBNAct(128, detail_channels, 1, padding=0)
+        if not self.ablate_detail_refinement:
+            self.detail_stages = nn.ModuleList(
+                _detail_stage(detail_channels, depth, deploy, detail_block_type)
+                for depth in detail_blocks
+            )
+
+        # Pretrained ResNet layer4 supplies S32 semantic context.  Keep the
+        # historical key name for checkpoint compatibility.
+        _ = semantic_blocks
+        if not self.ablate_dappm:
+            if self.context_stride == 16:
+                self.semantic_projection_s16 = ConvBNAct(
+                    256, semantic_channels, 1, padding=0
+                )
+            else:
+                self.semantic_projection = ConvBNAct(
+                    512, semantic_channels, 1, padding=0
+                )
+
+        # Keep Semantic -> Detail exactly as in the successful runs.
+        if self.use_guidance:
+            self.semantic_to_detail_1 = ConvBNAct(
+                256, detail_channels, 1, padding=0, activation=False
+            )
+            self.semantic_to_detail_scale_1 = nn.Parameter(
+                torch.full((1, detail_channels, 1, 1), 0.10)
+            )
+            if bilateral_fusion == "spatial":
+                self.semantic_to_detail_spatial_gate_1 = ResidualSpatialGate(
+                    detail_channels,
+                    detail_channels,
+                    hidden_channels=max(16, min(64, detail_channels // 2)),
+                )
+
+        # Independent semantic/context route.
+        if not self.ablate_dappm:
+            self.dappm = ProgressiveDAPPM(
+                semantic_channels,
+                dappm_channels,
+                semantic_channels,
+                pool_sizes=dappm_pool_sizes,
+            )
+            self.context_to_s16 = ConvBNAct(
+                semantic_channels,
+                256,
+                1,
+                padding=0,
+                activation=False,
+            )
+            self.context_scale = nn.Parameter(
+                torch.full((1, 256, 1, 1), 0.10)
+            )
+
+        # Train-only semantic deep supervision is kept unchanged.
+        semantic_aux_hidden = max(32, 256 // 4)
+        self.semantic_aux_head = nn.Sequential(
+            ConvBNAct(256, semantic_aux_hidden, 3),
+            nn.Conv2d(semantic_aux_hidden, 2, 1),
+        )
+
+        # Road geometry context remains detail-only.
+        if not self.ablate_strip_pooling:
+            self.strip_pooling = StripPoolingModule(detail_channels)
+
+        # Dedicated final road-aware fusion.  This is the same proven module
+        # from V3: independently normalize both branches, concatenate them,
+        # spatially gate the residual when requested, and keep Detail as the
+        # high-resolution anchor before directional refinement.
+        self.semantic_to_fusion = ConvBNAct(
+            256,
+            detail_channels,
+            1,
+            padding=0,
+        )
+        self.final_fusion = ControlledRoadFusion(
+            detail_channels,
+            refine_blocks=fusion_blocks,
+            deploy=deploy,
+            spatial_gate=(bilateral_fusion == "spatial"),
+            mode=final_fusion_mode,
+            asymmetric_kernels=not ablate_asymmetric_kernels,
+        )
+        self.activation = nn.ReLU(inplace=True)
+
+    @staticmethod
+    def _resize(x: Tensor, size: Tuple[int, int]) -> Tensor:
+        return F.interpolate(
+            x,
+            size=size,
+            mode="bilinear",
+            align_corners=False,
+        )
+
+    def detail_enrichment(
+        self,
+        shared_s8: Tensor,
+        semantic_s16: Tensor,
+        *,
+        shallow_s4: Optional[Tensor] = None,
+    ) -> Tensor:
+        """Build the persistent road-detail feature.
+
+        Semantic information may guide Detail because this route consistently
+        learned a meaningful scale in prior runs.  There is intentionally no
+        reverse Detail->Semantic path in V4.
+
+        When ablate_detail_refinement is set, the detail branch is reduced to
+        the raw S8 projection: no RepVGG refinement, no semantic-to-detail
+        guidance, and no strip pooling. This is a combined ablation of the
+        whole detail-refinement pathway, not a single-component removal.
+        """
+        if self.detail_stride == 4:
+            if shallow_s4 is None:
+                raise ValueError("The S4 detail variant requires the ResNet layer1 feature")
+            detail_before = self.detail_projection_s4(shallow_s4)
+        else:
+            detail_before = self.detail_projection(shared_s8)
+        if self.ablate_detail_refinement:
+            return detail_before
+
+        detail = self.detail_stages[0](detail_before)
+        if self.use_guidance:
+            semantic_delta = self._resize(
+                self.semantic_to_detail_1(semantic_s16),
+                detail.shape[-2:],
+            )
+            if self.bilateral_fusion == "spatial":
+                semantic_delta = (
+                    self.semantic_to_detail_spatial_gate_1(detail, semantic_delta)
+                    * semantic_delta
+                )
+            detail = self.activation(
+                detail + self.semantic_to_detail_scale_1 * semantic_delta
+            )
+        detail = self.detail_stages[1](detail)
+        if not self.ablate_strip_pooling:
+            detail = self.strip_pooling(detail)
+        return detail
+
+    def context_fusion(
+        self,
+        detail: Tensor,
+        semantic_s16: Tensor,
+        semantic_s32: Tensor,
+    ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
+        """Gather pyramid context and fuse it with the independent detail stream.
+
+        When ablate_dappm is set, semantic_s32 is left unused and the
+        semantic stream keeps exactly the pretrained stride-16 feature
+        (no S32 context injection).
+        """
+        if self.ablate_dappm:
+            semantic = semantic_s16
+        else:
+            if self.context_stride == 16:
+                context = self.semantic_projection_s16(semantic_s16)
+            else:
+                context = self.semantic_projection(semantic_s32)
+            context_s16 = self.context_to_s16(self.dappm(context))
+            if self.context_stride == 32:
+                context_s16 = self._resize(context_s16, semantic_s16.shape[-2:])
+            semantic = self.activation(
+                semantic_s16 + self.context_scale * context_s16
+            )
+
+        semantic_aux_logits: Optional[Tensor] = None
+        if self.training:
+            semantic_aux_logits = self.semantic_aux_head(semantic)
+
+        semantic_at_detail_stride = self._resize(
+            self.semantic_to_fusion(semantic),
+            detail.shape[-2:],
+        )
+        fused = self.final_fusion(detail, semantic_at_detail_stride)
+
+        if self.training:
+            return fused, semantic_aux_logits
+        return fused
+
+    def forward(
+        self,
+        shared_s8: Tensor,
+        semantic_s16: Tensor,
+        semantic_s32: Tensor,
+        *,
+        shallow_s4: Optional[Tensor] = None,
+    ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
+        detail = self.detail_enrichment(shared_s8, semantic_s16, shallow_s4=shallow_s4)
+        return self.context_fusion(
+            detail,
+            semantic_s16,
+            semantic_s32,
+        )
+
+    @torch.no_grad()
+    def gate_statistics(self) -> Dict[str, float]:
+        """Diagnostics for S->D, S32 context, and final road fusion.
+
+        Entries for an ablated component are simply omitted rather than
+        raising, since its parameters do not exist in that configuration.
+        """
+        gates: Dict[str, Tensor] = {}
+        if self.final_fusion.mode in {"gated", "gate_one"}:
+            gates["semantic_to_final"] = self.final_fusion.fusion_scale
+        if self.use_guidance:
+            gates["semantic_to_detail"] = self.semantic_to_detail_scale_1
+        if not self.ablate_dappm:
+            gates[f"s{self.context_stride}_context_to_s16"] = self.context_scale
+
+        statistics: Dict[str, float] = {}
+        for name, gate in gates.items():
+            detached = gate.detach().float()
+            statistics[f"{name}_abs_mean"] = float(
+                detached.abs().mean().cpu()
+            )
+            statistics[f"{name}_abs_max"] = float(
+                detached.abs().max().cpu()
+            )
+
+        if self.bilateral_fusion == "spatial" and self.use_guidance:
+            statistics["semantic_to_detail_spatial_mean"] = float(
+                self.semantic_to_detail_spatial_gate_1.last_mean.cpu()
+            )
+            statistics["semantic_to_detail_spatial_std"] = float(
+                self.semantic_to_detail_spatial_gate_1.last_std.cpu()
+            )
+        if self.final_fusion.spatial_gate:
+            statistics["final_fusion_spatial_mean"] = float(
+                self.final_fusion.fusion_spatial_gate.last_mean.cpu()
+            )
+            statistics["final_fusion_spatial_std"] = float(
+                self.final_fusion.fusion_spatial_gate.last_std.cpu()
+            )
+        return statistics
+
+
+class DualBranchRoadNet(nn.Module):
+    """Dual-resolution road model with progressive-unfreezing support."""
+
+    PHASE_NAMES = {
+        0: "head_only",
+        1: "head_plus_dual_branch",
+        2: "plus_resnet_layer3_layer4",
+        3: "plus_resnet_layer2",
+        4: "all_trainable",
+    }
+
+    def __init__(
+        self,
+        num_classes: int = 2,
+        detail_channels: int = 96,
+        semantic_channels: int = 192,
+        dappm_channels: int = 32,
+        dappm_pool_sizes: Sequence[int] = (1, 2, 4, 8),
+        detail_blocks: Sequence[int] = (2, 2),
+        semantic_blocks: int = 2,
+        fusion_blocks: int = 1,
+        bilateral_fusion: str = "spatial",
+        decoder_s4_channels: int = 64,
+        decoder_s2_channels: int = 32,
+        full_channels: int = 24,
+        dropout: float = 0.05,
+        imagenet_pretrained: bool = True,
+        encoder_weights_path: Optional[str] = None,
+        deploy: bool = False,
+        ablate_dappm: bool = False,
+        ablate_detail_refinement: bool = False,
+        ablate_strip_pooling: bool = False,
+        ablate_guidance: bool = False,
+        final_fusion_mode: str = "gated",
+        detail_block_type: str = "repvgg",
+        ablate_asymmetric_kernels: bool = False,
+        detail_stride: int = 8,
+        context_stride: int = 32,
+    ) -> None:
+        super().__init__()
+        self.encoder = TruncatedResNet34(
+            imagenet_pretrained=imagenet_pretrained,
+            encoder_weights_path=encoder_weights_path,
+            include_layer4=(context_stride == 32),
+        )
+        self.dual_branch = DualResolutionContext(
+            detail_channels=detail_channels,
+            semantic_channels=semantic_channels,
+            dappm_channels=dappm_channels,
+            dappm_pool_sizes=dappm_pool_sizes,
+            detail_blocks=detail_blocks,
+            semantic_blocks=semantic_blocks,
+            fusion_blocks=fusion_blocks,
+            bilateral_fusion=bilateral_fusion,
+            deploy=deploy,
+            ablate_dappm=ablate_dappm,
+            ablate_detail_refinement=ablate_detail_refinement,
+            ablate_strip_pooling=ablate_strip_pooling,
+            ablate_guidance=ablate_guidance,
+            final_fusion_mode=final_fusion_mode,
+            detail_block_type=detail_block_type,
+            ablate_asymmetric_kernels=ablate_asymmetric_kernels,
+            detail_stride=detail_stride,
+            context_stride=context_stride,
+        )
+        self.decode_head = RoadReconstructionDecoder(
+            stem_channels=64,
+            shallow_channels=64,
+            fused_channels=detail_channels,
+            s4_channels=decoder_s4_channels,
+            s2_channels=decoder_s2_channels,
+            full_channels=full_channels,
+            num_classes=num_classes,
+            dropout=dropout,
+            deploy=deploy,
+            asymmetric_kernels=not ablate_asymmetric_kernels,
+        )
+        self.current_phase = 4
+
+    def forward(self, image: Tensor):
+        """V4: separate Detail and Semantic branches until final road fusion."""
+        output_size = image.shape[-2:]
+
+        # Eval or phase 4: everything runs normally.
+        if not self.training or self.current_phase >= 4:
+            stem = self.encoder.stem(image)
+            shallow = self.encoder.layer1(self.encoder.maxpool(stem))
+            shared = self.encoder.layer2(shallow)
+            semantic = self.encoder.layer3(shared)
+
+            # Semantic remains independent: no Detail -> Semantic injection.
+            detail = self.dual_branch.detail_enrichment(shared, semantic, shallow_s4=shallow)
+            context = self.encoder.layer4(semantic)
+            dual_branch_output = self.dual_branch.context_fusion(
+                detail,
+                semantic,
+                context,
+            )
+
+        # Phase 0: decoder/head only. Encoder + dual branch frozen.
+        elif self.current_phase == 0:
+            with torch.no_grad():
+                stem = self.encoder.stem(image)
+                shallow = self.encoder.layer1(self.encoder.maxpool(stem))
+                shared = self.encoder.layer2(shallow)
+                semantic = self.encoder.layer3(shared)
+                detail = self.dual_branch.detail_enrichment(shared, semantic, shallow_s4=shallow)
+                context = self.encoder.layer4(semantic)
+                dual_branch_output = self.dual_branch.context_fusion(
+                    detail,
+                    semantic,
+                    context,
+                )
+
+        # Phase 1: dual branch trainable; entire ResNet frozen.
+        elif self.current_phase == 1:
+            with torch.no_grad():
+                stem = self.encoder.stem(image)
+                shallow = self.encoder.layer1(self.encoder.maxpool(stem))
+                shared = self.encoder.layer2(shallow)
+                semantic = self.encoder.layer3(shared)
+                context = self.encoder.layer4(semantic)
+
+            detail = self.dual_branch.detail_enrichment(shared, semantic, shallow_s4=shallow)
+            dual_branch_output = self.dual_branch.context_fusion(
+                detail,
+                semantic,
+                context,
+            )
+
+        # Phase 2: layer3 + layer4 + dual branch trainable.
+        elif self.current_phase == 2:
+            with torch.no_grad():
+                stem = self.encoder.stem(image)
+                shallow = self.encoder.layer1(self.encoder.maxpool(stem))
+                shared = self.encoder.layer2(shallow)
+
+            semantic = self.encoder.layer3(shared)
+            detail = self.dual_branch.detail_enrichment(shared, semantic, shallow_s4=shallow)
+            context = self.encoder.layer4(semantic)
+            dual_branch_output = self.dual_branch.context_fusion(
+                detail,
+                semantic,
+                context,
+            )
+
+        # Phase 3: layer2 + layer3 + layer4 + dual branch trainable.
+        else:
+            with torch.no_grad():
+                stem = self.encoder.stem(image)
+                shallow = self.encoder.layer1(self.encoder.maxpool(stem))
+
+            shared = self.encoder.layer2(shallow)
+            semantic = self.encoder.layer3(shared)
+            detail = self.dual_branch.detail_enrichment(shared, semantic, shallow_s4=shallow)
+            context = self.encoder.layer4(semantic)
+            dual_branch_output = self.dual_branch.context_fusion(
+                detail,
+                semantic,
+                context,
+            )
+
+        if self.training:
+            fused, semantic_aux_logits = dual_branch_output
+        else:
+            fused = dual_branch_output
+
+        road_logits = self.decode_head(
+            stem,
+            shallow,
+            fused,
+            output_size,
+        )
+        if self.training:
+            return semantic_aux_logits, road_logits
+        return road_logits
+
+    def set_trainable_phase(self, phase: int) -> str:
+        phase = int(phase)
+        if phase not in self.PHASE_NAMES:
+            raise ValueError(f"Unknown trainable phase: {phase}")
+        self.current_phase = phase
+        return self.PHASE_NAMES[phase]
+
+    def enforce_frozen_norm_eval(self, freeze_encoder_bn: bool = True) -> None:
+        frozen_modules: list[nn.Module] = []
+        if self.current_phase == 0:
+            frozen_modules.append(self.dual_branch)
+        if self.current_phase <= 1:
+            frozen_modules.extend((self.encoder.layer3, self.encoder.layer4))
+        if self.current_phase <= 2:
+            frozen_modules.append(self.encoder.layer2)
+        if self.current_phase <= 3:
+            frozen_modules.extend((self.encoder.stem, self.encoder.layer1))
+        for frozen in frozen_modules:
+            for module in frozen.modules():
+                if isinstance(module, nn.BatchNorm2d):
+                    module.eval()
+        if freeze_encoder_bn:
+            for module in self.encoder.modules():
+                if isinstance(module, nn.BatchNorm2d):
+                    module.eval()
+
+    def trainable_parameter_counts(self) -> Tuple[int, int]:
+        total = sum(parameter.numel() for parameter in self.parameters())
+        modules: list[nn.Module] = [self.decode_head]
+        if self.current_phase >= 1:
+            modules.append(self.dual_branch)
+        if self.current_phase >= 2:
+            modules.extend((self.encoder.layer3, self.encoder.layer4))
+        if self.current_phase >= 3:
+            modules.append(self.encoder.layer2)
+        if self.current_phase >= 4:
+            modules.extend((self.encoder.stem, self.encoder.layer1))
+        trainable = sum(
+            parameter.numel()
+            for module in modules
+            for parameter in module.parameters()
+        )
+        return trainable, total
+
+    def optimization_modules(self) -> Dict[str, Iterable[Tuple[str, nn.Parameter]]]:
+        """Named parameters per optimizer group.
+
+        Names (not just tensors) are needed so build_optimizer() can
+        correctly classify broadcast-shaped gate/scale parameters (e.g.
+        semantic_to_detail_scale_1, context_scale, fusion_scale -- all stored
+        as (1, C, 1, 1) for
+        broadcasting) as "no weight decay", the same treatment BatchNorm
+        weight/bias already get. A plain ndim<=1 check misses these: they
+        are semantically per-channel scales, not weight matrices, but their
+        broadcast shape has ndim==4.
+        """
+
+        def named(module: nn.Module, prefix: str) -> Iterable[Tuple[str, nn.Parameter]]:
+            return (
+                (f"{prefix}.{name}", parameter)
+                for name, parameter in module.named_parameters()
+            )
+
+        return {
+            "head": named(self.decode_head, "decode_head"),
+            "dual_branch": named(self.dual_branch, "dual_branch"),
+            "layer3": itertools.chain(
+                named(self.encoder.layer3, "encoder.layer3"),
+                named(self.encoder.layer4, "encoder.layer4"),
+            ),
+            "layer2": named(self.encoder.layer2, "encoder.layer2"),
+            "early_encoder": itertools.chain(
+                named(self.encoder.stem, "encoder.stem"),
+                named(self.encoder.layer1, "encoder.layer1"),
+            ),
+        }
+
+    def switch_to_deploy(self) -> None:
+        for module in list(self.modules()):
+            if isinstance(module, (RepVGGBlock, RepDepthwiseBlock)):
+                module.switch_to_deploy()
+
+
+def build_model(args) -> DualBranchRoadNet:
+    """Build from an argparse Namespace or compatible attribute container."""
+    return DualBranchRoadNet(
+        num_classes=2,
+        detail_channels=int(args.detail_channels),
+        semantic_channels=int(args.semantic_channels),
+        dappm_channels=int(args.dappm_channels),
+        dappm_pool_sizes=tuple(int(value) for value in args.dappm_pool_sizes),
+        detail_blocks=tuple(int(value) for value in args.detail_blocks),
+        semantic_blocks=int(args.semantic_blocks),
+        fusion_blocks=int(args.fusion_blocks),
+        bilateral_fusion=str(getattr(args, "bilateral_fusion", "static")),
+        decoder_s4_channels=int(args.decoder_s4_channels),
+        decoder_s2_channels=int(args.decoder_s2_channels),
+        full_channels=int(args.full_channels),
+        dropout=float(args.dropout),
+        imagenet_pretrained=bool(args.imagenet_pretrained),
+        encoder_weights_path=args.encoder_weights_path,
+        ablate_dappm=bool(getattr(args, "ablate_dappm", False)),
+        ablate_detail_refinement=bool(
+            getattr(args, "ablate_detail_refinement", False)
+        ),
+        ablate_strip_pooling=bool(
+            getattr(args, "ablate_strip_pooling", False)
+        ),
+        ablate_guidance=bool(getattr(args, "ablate_guidance", False)),
+        final_fusion_mode=str(getattr(args, "final_fusion_mode", "gated")),
+        detail_block_type=str(getattr(args, "detail_block_type", "repvgg")),
+        ablate_asymmetric_kernels=bool(
+            getattr(args, "ablate_asymmetric_kernels", False)
+        ),
+        detail_stride=int(getattr(args, "detail_stride", 8)),
+        context_stride=int(getattr(args, "context_stride", 32)),
+    )
