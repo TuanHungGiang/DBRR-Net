@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -87,13 +88,36 @@ def train_command(variant: str, data: Path, checkpoint: Path, output: Path) -> l
     return command
 
 
-def test_command(data: Path, checkpoint: Path) -> list[str]:
+def evaluation_command(data: Path, checkpoint: Path, subset: str) -> list[str]:
     return [
         sys.executable, "-u", "test_native.py", "--ckpt", str(checkpoint),
-        "--dataset", "massachusetts", "--subset", "all178", "--thr", "0.72",
+        "--dataset", "massachusetts", "--subset", subset, "--val-count", "61",
         "--weights", "ema", "--tta-mode", "flip4", "--tta-merge", "probabilities",
         "--amp", "float16", "--data-root", str(data), "--test-list", str(data / "test.txt"),
     ]
+
+
+def calibrate_threshold(command: list[str], env: dict[str, str]) -> str:
+    threshold = None
+    with subprocess.Popen(
+        command, cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        encoding="utf-8", errors="replace", bufsize=1,
+    ) as process:
+        assert process.stdout is not None
+        try:
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                match = re.match(r"VAL-CALIBRATED threshold=(\d+(?:\.\d+)?) pooled road IoU=", line)
+                if match:
+                    threshold = match.group(1)
+        except KeyboardInterrupt:
+            process.terminate()
+            raise
+        if process.wait():
+            raise subprocess.CalledProcessError(process.returncode, command)
+    if threshold is None or not 0 <= float(threshold) <= 1:
+        raise RuntimeError("val61 evaluation did not return a valid calibrated threshold")
+    return threshold
 
 
 def main() -> None:
@@ -107,6 +131,7 @@ def main() -> None:
     args = parser.parse_args()
     data = args.data_root.resolve()
     output = args.out_root.resolve() / "seed_42" / args.variant
+    env = dict(os.environ, OMP_NUM_THREADS="2", TORCH_NCCL_ASYNC_ERROR_HANDLING="1")
     if args.stage == "train":
         checkpoint = output / "initialization.pt"
         if not args.dry_run:
@@ -117,15 +142,24 @@ def main() -> None:
                     raise FileNotFoundError(required)
             checkpoint = restore_checkpoint(args.init_source.resolve(), checkpoint)
         command = train_command(args.variant, data, checkpoint, output)
-    else:
-        checkpoint = output / "best_calibrated_road_iou.pt"
-        if not args.dry_run and not checkpoint.is_file():
-            raise FileNotFoundError(f"Run train first: {checkpoint}")
-        print("all178 includes the 61 validation images. Fixed threshold = 0.72.", flush=True)
-        command = test_command(data, checkpoint)
+        print(shlex.join(command), flush=True)
+        if not args.dry_run:
+            subprocess.run(command, cwd=REPO, env=env, check=True)
+        return
+
+    checkpoint = output / "best_calibrated_road_iou.pt"
+    if not args.dry_run and not checkpoint.is_file():
+        raise FileNotFoundError(f"Run train first: {checkpoint}")
+    calibration = evaluation_command(data, checkpoint, "val61") + [
+        "--search-threshold", "--threshold-min", "0.20",
+        "--threshold-max", "0.80", "--threshold-step", "0.02",
+    ]
+    print(shlex.join(calibration), flush=True)
+    threshold = "<val61-threshold>" if args.dry_run else calibrate_threshold(calibration, env)
+    print(f"Locked val61 threshold = {threshold}. all178 includes the 61 validation images.", flush=True)
+    command = evaluation_command(data, checkpoint, "all178") + ["--thr", threshold]
     print(shlex.join(command), flush=True)
     if not args.dry_run:
-        env = dict(os.environ, OMP_NUM_THREADS="2", TORCH_NCCL_ASYNC_ERROR_HANDLING="1")
         subprocess.run(command, cwd=REPO, env=env, check=True)
 
 
